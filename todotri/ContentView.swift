@@ -9,6 +9,9 @@ import SwiftUI
 #if canImport(FirebaseFirestore)
 import FirebaseFirestore
 #endif
+#if canImport(FirebaseAuth)
+import FirebaseAuth
+#endif
 
 // File ini sengaja dipakai sebagai contoh belajar SwiftUI.
 // Inti materinya adalah memahami alur data dan memilih property wrapper yang tepat.
@@ -118,6 +121,87 @@ struct TodoItem: Identifiable, Equatable, Codable {
         try container.encode(priority, forKey: .priority)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(dueDate, forKey: .dueDate)
+    }
+}
+
+@MainActor
+final class FirebaseAuthManager: NSObject, ObservableObject {
+    @Published var user: User?
+    @Published var isLoading = true
+    @Published var isBusy = false
+    @Published var errorMessage: String?
+
+    private var authStateHandle: AuthStateDidChangeListenerHandle?
+
+    override init() {
+        super.init()
+        authStateHandle = Auth.auth().addStateDidChangeListener { [weak self] _, user in
+            self?.user = user
+            self?.isLoading = false
+        }
+    }
+
+    deinit {
+        if let authStateHandle {
+            Auth.auth().removeStateDidChangeListener(authStateHandle)
+        }
+    }
+
+    func signIn(email: String, password: String) async {
+        await authenticate(email: email, password: password, createAccount: false)
+    }
+
+    func signUp(email: String, password: String) async {
+        await authenticate(email: email, password: password, createAccount: true)
+    }
+
+    func signOut() {
+        do {
+            try Auth.auth().signOut()
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func authenticate(email: String, password: String, createAccount: Bool) async {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !trimmedEmail.isEmpty, !trimmedPassword.isEmpty else {
+            errorMessage = "Email dan password tidak boleh kosong."
+            return
+        }
+
+        isBusy = true
+        defer { isBusy = false }
+
+        do {
+            if createAccount {
+                try await withCheckedThrowingContinuation { continuation in
+                    Auth.auth().createUser(withEmail: trimmedEmail, password: trimmedPassword) { _, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
+                }
+            } else {
+                try await withCheckedThrowingContinuation { continuation in
+                    Auth.auth().signIn(withEmail: trimmedEmail, password: trimmedPassword) { _, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
+                }
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
@@ -260,21 +344,37 @@ final class TodoStore: ObservableObject {
         guard let remoteItems = await firebaseSync.fetchItems(), !remoteItems.isEmpty else { return }
         items = remoteItems
     }
+
+    func refreshFromCloud() async {
+        await loadItemsFromCloudIfAvailable()
+    }
 }
 
 struct ContentView: View {
-    // @StateObject dipakai karena ContentView adalah pemilik pertama dari TodoStore.
-    // Artinya, object ini dibuat sekali oleh view ini dan dijaga agar tidak terus dibuat ulang.
-    // Ini cocok untuk data yang harus bertahan selama view hidup.
-    // Jika object seperti ini dibuat dengan cara yang salah, SwiftUI bisa menganggapnya sebagai object baru saat body dihitung ulang.
+    // ContentView menjadi gate utama antara layar autentikasi dan layar todo.
+    @StateObject private var auth = FirebaseAuthManager()
     @StateObject private var store = TodoStore()
 
     var body: some View {
-        // ContentView hanya bertugas menyiapkan environment untuk view di bawahnya.
-        // Setelah store diberikan lewat environment, child view bisa mengakses data yang sama tanpa diteruskan satu per satu.
-        NavigationStack {
-            TodoListView()
-                .environmentObject(store)
+        Group {
+            if auth.isLoading {
+                AuthLoadingView()
+            } else if auth.user != nil {
+                NavigationStack {
+                    TodoListView()
+                        .environmentObject(store)
+                        .environmentObject(auth)
+                }
+            } else {
+                AuthView()
+                    .environmentObject(auth)
+            }
+        }
+        .onChange(of: auth.user?.uid) { newValue in
+            guard newValue != nil else { return }
+            Task {
+                await store.refreshFromCloud()
+            }
         }
     }
 }
@@ -303,6 +403,7 @@ struct TodoListView: View {
     // Keuntungan pendekatan ini adalah parent tetap jadi sumber kebenaran tunggal,
     // sementara child bisa membaca data yang sama tanpa dibuatkan salinan baru.
     @EnvironmentObject var store: TodoStore
+    @EnvironmentObject var auth: FirebaseAuthManager
 
     // Filter yang dipilih juga state lokal, karena hanya memengaruhi tampilan di view ini.
     // Saat nilai ini berubah, daftar yang tampil ikut berganti tanpa mengubah isi data aslinya.
@@ -612,6 +713,20 @@ struct TodoListView: View {
             saveSortToDefaults(newValue)
         }
         .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Menu {
+                    Text(auth.user?.email ?? "Signed in")
+
+                    Button(role: .destructive) {
+                        auth.signOut()
+                    } label: {
+                        Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                } label: {
+                    Image(systemName: "person.circle")
+                }
+            }
+
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
                     Button {
@@ -682,6 +797,149 @@ struct StatsHeaderView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.thinMaterial))
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+struct AuthLoadingView: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(.systemTeal).opacity(0.18), Color(.systemBlue).opacity(0.14), Color(.systemBackground)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                ProgressView()
+                    .scaleEffect(1.2)
+                Text("Checking session...")
+                    .font(.headline)
+                Text("Preparing your workspace")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(28)
+            .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.ultraThinMaterial))
+            .padding()
+        }
+    }
+}
+
+struct AuthView: View {
+    @EnvironmentObject var auth: FirebaseAuthManager
+    @State private var email: String = ""
+    @State private var password: String = ""
+    @State private var mode: AuthMode = .signIn
+    @FocusState private var emailFocused: Bool
+
+    enum AuthMode: String, CaseIterable, Identifiable {
+        case signIn = "Sign In"
+        case signUp = "Create Account"
+
+        var id: String { rawValue }
+    }
+
+    private var canSubmit: Bool {
+        !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !auth.isBusy
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(.systemIndigo).opacity(0.25), Color(.systemTeal).opacity(0.18), Color(.systemBackground)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 18) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 42, weight: .bold))
+                            .foregroundStyle(.blue)
+
+                        Text("Todotri")
+                            .font(.largeTitle.bold())
+                        Text("Sign in with email to sync your tasks with Firebase.")
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 24)
+
+                    VStack(spacing: 14) {
+                        Picker("Mode", selection: $mode) {
+                            ForEach(AuthMode.allCases) { option in
+                                Text(option.rawValue).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        VStack(spacing: 12) {
+                            TextField("Email", text: $email)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.emailAddress)
+                                .disableAutocorrection(true)
+                                .focused($emailFocused)
+                                .padding(14)
+                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.thinMaterial))
+
+                            SecureField("Password", text: $password)
+                                .padding(14)
+                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.thinMaterial))
+                        }
+
+                        if let errorMessage = auth.errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        Button {
+                            Task {
+                                switch mode {
+                                case .signIn:
+                                    await auth.signIn(email: email, password: password)
+                                case .signUp:
+                                    await auth.signUp(email: email, password: password)
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if auth.isBusy {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Text(mode.rawValue)
+                                        .fontWeight(.semibold)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 14)
+                            .foregroundStyle(.white)
+                            .background(canSubmit ? Color.blue : Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .disabled(!canSubmit)
+
+                        Text("Firebase Authentication akan memakai email/password. Google sign-in bisa ditambahkan setelah URL scheme dan GoogleSignIn SDK disiapkan.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(18)
+                    .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.ultraThinMaterial))
+                    .shadow(color: .black.opacity(0.08), radius: 18, x: 0, y: 10)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 24)
+            }
+        }
+        .onAppear {
+            emailFocused = true
+        }
     }
 }
 
@@ -954,13 +1212,17 @@ struct ContentView_Previews: PreviewProvider {
 final class FirebaseTodoSyncService {
     static let shared = FirebaseTodoSyncService()
 
-    private let collectionName = "todotri"
-    private let documentID = "default-list"
+    private let usersCollectionName = "users"
+    private let listsCollectionName = "lists"
+    private let defaultListDocumentID = "default-list"
+    private let legacyCollectionName = "todotri"
 
     private init() {}
 
     func upload(items: [TodoItem]) async {
         #if canImport(FirebaseFirestore)
+        guard let uid = Auth.auth().currentUser?.uid else { return }
+
         let payload: [String: Any] = [
             "items": items.map { $0.firebaseMap },
             "updatedAt": Date().timeIntervalSince1970
@@ -968,8 +1230,10 @@ final class FirebaseTodoSyncService {
 
         do {
             try await Firestore.firestore()
-                .collection(collectionName)
-                .document(documentID)
+                .collection(usersCollectionName)
+                .document(uid)
+                .collection(listsCollectionName)
+                .document(defaultListDocumentID)
                 .setData(payload, merge: true)
         } catch {
             print("Failed to upload items to Firebase: \(error)")
@@ -979,15 +1243,25 @@ final class FirebaseTodoSyncService {
 
     func fetchItems() async -> [TodoItem]? {
         #if canImport(FirebaseFirestore)
+        guard let uid = Auth.auth().currentUser?.uid else { return nil }
+
         do {
             let document = try await Firestore.firestore()
-                .collection(collectionName)
-                .document(documentID)
+                .collection(usersCollectionName)
+                .document(uid)
+                .collection(listsCollectionName)
+                .document(defaultListDocumentID)
                 .getDocument()
 
-            guard let rawItems = document.data()?["items"] as? [[String: Any]] else { return nil }
-            let decoded = rawItems.compactMap(TodoItem.init(firebaseMap:))
-            return decoded
+            if let rawItems = document.data()?["items"] as? [[String: Any]] {
+                return rawItems.compactMap(TodoItem.init(firebaseMap:))
+            }
+
+            if let migrated = try await migrateLegacyListIfNeeded(uid: uid) {
+                return migrated
+            }
+
+            return nil
         } catch {
             print("Failed to fetch items from Firebase: \(error)")
             return nil
@@ -996,6 +1270,37 @@ final class FirebaseTodoSyncService {
         return nil
         #endif
     }
+
+    #if canImport(FirebaseFirestore)
+    private func migrateLegacyListIfNeeded(uid: String) async throws -> [TodoItem]? {
+        let legacyDocument = try await Firestore.firestore()
+            .collection(legacyCollectionName)
+            .document(defaultListDocumentID)
+            .getDocument()
+
+        guard let rawItems = legacyDocument.data()?["items"] as? [[String: Any]] else {
+            return nil
+        }
+
+        let decoded = rawItems.compactMap(TodoItem.init(firebaseMap:))
+        guard !decoded.isEmpty else { return nil }
+
+        let payload: [String: Any] = [
+            "items": decoded.map { $0.firebaseMap },
+            "updatedAt": Date().timeIntervalSince1970,
+            "migratedFromLegacy": true
+        ]
+
+        try await Firestore.firestore()
+            .collection(usersCollectionName)
+            .document(uid)
+            .collection(listsCollectionName)
+            .document(defaultListDocumentID)
+            .setData(payload, merge: true)
+
+        return decoded
+    }
+    #endif
 }
 
 private extension TodoItem {
