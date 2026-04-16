@@ -60,6 +60,7 @@ final class TodoStore: ObservableObject {
     //
     // *ADDED* Ringkasnya: source of truth tetap di memori (items),
     // lalu setiap perubahan disinkronkan ke disk (JSON) agar persisten.
+    // anjay coba test
     @Published var items: [TodoItem] = [
         TodoItem(title: "Learn SwiftUI", notes: "Focus on parent-child data flow", isDone: false),
         TodoItem(title: "Weekly groceries", notes: "Milk, eggs, fruit", isDone: true)
