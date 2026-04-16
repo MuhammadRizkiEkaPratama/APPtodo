@@ -1,0 +1,21 @@
+.DS_Store
+
+# VS Code local settings and agent/MCP config
+.vscode/
+
+# Xcode build artifacts and user-specific state
+DerivedData/
+*.xcuserstate
+**/xcuserdata/
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Common local backup files
+*.swp
+*.swo
