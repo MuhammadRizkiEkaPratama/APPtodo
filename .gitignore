@@ -3,6 +3,9 @@
 # VS Code local settings and agent/MCP config
 .vscode/
 
+# Local secret files and credential folders
+.secret/
+
 # Xcode build artifacts and user-specific state
 DerivedData/
 *.xcuserstate

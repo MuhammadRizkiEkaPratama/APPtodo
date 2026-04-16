@@ -23,6 +23,38 @@ import FirebaseFirestore
 // 3. Siapa yang hanya membaca atau mengedit data tersebut?
 // Kalau tiga pertanyaan ini dijawab dengan benar, wrapper yang tepat biasanya langsung jelas.
 
+enum TodoPriority: Int, CaseIterable, Identifiable, Codable {
+    case low = 0
+    case medium = 1
+    case high = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .low: return "arrow.down"
+        case .medium: return "equal"
+        case .high: return "arrow.up"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .low: return .blue
+        case .medium: return .orange
+        case .high: return .red
+        }
+    }
+}
+
 struct TodoItem: Identifiable, Equatable, Codable {
     // id adalah identitas unik untuk setiap item.
     // SwiftUI memakai identitas ini untuk membedakan satu task dengan task lain saat daftar dirender ulang.
@@ -34,6 +66,59 @@ struct TodoItem: Identifiable, Equatable, Codable {
     var title: String
     var notes: String
     var isDone: Bool
+    var priority: TodoPriority = .medium
+    var createdAt: Date = .now
+    var dueDate: Date? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case notes
+        case isDone
+        case priority
+        case createdAt
+        case dueDate
+    }
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        notes: String,
+        isDone: Bool,
+        priority: TodoPriority = .medium,
+        createdAt: Date = .now,
+        dueDate: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.notes = notes
+        self.isDone = isDone
+        self.priority = priority
+        self.createdAt = createdAt
+        self.dueDate = dueDate
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try container.decode(String.self, forKey: .title)
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        isDone = try container.decodeIfPresent(Bool.self, forKey: .isDone) ?? false
+        priority = try container.decodeIfPresent(TodoPriority.self, forKey: .priority) ?? .medium
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
+        dueDate = try container.decodeIfPresent(Date.self, forKey: .dueDate)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(title, forKey: .title)
+        try container.encode(notes, forKey: .notes)
+        try container.encode(isDone, forKey: .isDone)
+        try container.encode(priority, forKey: .priority)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encodeIfPresent(dueDate, forKey: .dueDate)
+    }
 }
 
 // TodoStore adalah sumber data utama untuk aplikasi ini.
@@ -93,14 +178,22 @@ final class TodoStore: ObservableObject {
         }
     }
 
-    func add(title: String) {
+    func add(
+        title: String,
+        notes: String = "",
+        priority: TodoPriority = .medium,
+        dueDate: Date? = nil
+    ) {
         // Input di-trim supaya spasi di awal dan akhir tidak dihitung sebagai isi task.
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         // Item baru ditambahkan di depan daftar agar hasil input langsung terlihat.
         // Perubahan ini cukup dilakukan di store; SwiftUI akan mengurus pembaruan tampilannya.
-        items.insert(TodoItem(title: trimmed, notes: "", isDone: false), at: 0)
+        items.insert(
+            TodoItem(title: trimmed, notes: notes, isDone: false, priority: priority, dueDate: dueDate),
+            at: 0
+        )
     }
 
     func remove(at offsets: IndexSet) {
@@ -113,6 +206,16 @@ final class TodoStore: ObservableObject {
         // Penghapusan berdasarkan id lebih aman daripada berdasarkan index,
         // karena index bisa berubah saat filter aktif atau saat data diurutkan ulang.
         items.removeAll { $0.id == id }
+    }
+
+    func clearCompleted() {
+        items.removeAll { $0.isDone }
+    }
+
+    func markAllAsDone() {
+        for index in items.indices {
+            items[index].isDone = true
+        }
     }
 
     private func saveItemsToJSON() {
@@ -185,6 +288,15 @@ struct TodoListView: View {
         var id: String { rawValue }
     }
 
+    enum TaskSort: String, CaseIterable, Identifiable {
+        case newest = "Newest"
+        case oldest = "Oldest"
+        case priority = "Priority"
+        case dueDate = "Due Date"
+
+        var id: String { rawValue }
+    }
+
     // @EnvironmentObject dipakai karena TodoListView tidak memiliki store sendiri.
     // View ini hanya memakai data yang sudah disediakan oleh parent view.
     // Ini contoh "use the data, do not own the data".
@@ -192,14 +304,12 @@ struct TodoListView: View {
     // sementara child bisa membaca data yang sama tanpa dibuatkan salinan baru.
     @EnvironmentObject var store: TodoStore
 
-    // @State dipakai untuk data UI lokal milik view ini sendiri.
-    // newTitle hanya dibutuhkan oleh text field di layar ini, jadi tidak perlu disimpan di store.
-    // Kalau state seperti ini dipindahkan ke store, kita justru mencampur data bisnis dan data tampilan.
-    @State private var newTitle: String = ""
-
     // Filter yang dipilih juga state lokal, karena hanya memengaruhi tampilan di view ini.
     // Saat nilai ini berubah, daftar yang tampil ikut berganti tanpa mengubah isi data aslinya.
     @State private var selectedFilter: TaskFilter = .all
+    @State private var selectedSort: TaskSort = .newest
+    @State private var searchText: String = ""
+    @State private var isShowingCreateSheet: Bool = false
 
     // *ADDED* Metode persist 2: UserDefaults.
     // *ADDED* Filter terakhir yang dipilih disimpan sebagai preferensi kecil.
@@ -216,34 +326,52 @@ struct TodoListView: View {
     // *ADDED* Ringkasnya: UserDefaults menyimpan preferensi kecil,
     // bukan menyimpan seluruh data task.
     private let selectedFilterKey = "todo.selectedFilter"
+    private let selectedSortKey = "todo.selectedSort"
 
-    // Focus state juga milik view ini, karena berhubungan dengan kondisi input di layar.
-    // Ini bukan data task, melainkan status interaksi user dengan text field.
-    @FocusState private var inputFocused: Bool
-
-    private var filteredIDs: [UUID] {
-        // Computed property ini tidak menyimpan apa pun secara permanen.
-        // Ia hanya menghitung ulang daftar id berdasarkan filter yang aktif dan isi store saat ini.
+    private var visibleItems: [TodoItem] {
+        let base: [TodoItem]
         switch selectedFilter {
         case .all:
-            return store.items.map(\.id)
+            base = store.items
         case .open:
-            return store.items.filter { !$0.isDone }.map(\.id)
+            base = store.items.filter { !$0.isDone }
         case .done:
-            return store.items.filter { $0.isDone }.map(\.id)
+            base = store.items.filter { $0.isDone }
         }
-    }
 
-    private var trimmedInput: String {
-        // Pemisahan ini membuat validasi input lebih mudah dibaca.
-        // newTitle adalah data mentah dari user, sedangkan trimmedInput adalah versi yang siap dipakai.
-        newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+        let searched = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? base
+            : base.filter {
+                $0.title.localizedCaseInsensitiveContains(searchText)
+                    || $0.notes.localizedCaseInsensitiveContains(searchText)
+            }
 
-    private var canAdd: Bool {
-        // Tombol Add hanya aktif kalau input benar-benar berisi teks bermakna.
-        // Ini contoh validasi ringan yang langsung mempengaruhi state tampilan.
-        !trimmedInput.isEmpty
+        switch selectedSort {
+        case .newest:
+            return searched.sorted { $0.createdAt > $1.createdAt }
+        case .oldest:
+            return searched.sorted { $0.createdAt < $1.createdAt }
+        case .priority:
+            return searched.sorted {
+                if $0.priority.rawValue == $1.priority.rawValue {
+                    return $0.createdAt > $1.createdAt
+                }
+                return $0.priority.rawValue > $1.priority.rawValue
+            }
+        case .dueDate:
+            return searched.sorted {
+                switch ($0.dueDate, $1.dueDate) {
+                case let (lhs?, rhs?):
+                    return lhs < rhs
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                case (.none, .none):
+                    return $0.createdAt > $1.createdAt
+                }
+            }
+        }
     }
 
     // Fungsi ini mengubah satu item di array menjadi Binding.
@@ -253,18 +381,6 @@ struct TodoListView: View {
     private func binding(for id: UUID) -> Binding<TodoItem>? {
         guard let index = store.items.firstIndex(where: { $0.id == id }) else { return nil }
         return $store.items[index]
-    }
-
-    // Tambah task dilakukan lewat store, karena store adalah pemilik data utama.
-    // View ini hanya memicu perubahan, bukan menyimpan daftar task sendiri.
-    // Setelah store berubah, semua view yang mengamati store akan ikut menerima pembaruan.
-    private func addTask() {
-        guard canAdd else { return }
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
-            store.add(title: trimmedInput)
-        }
-        newTitle = ""
-        inputFocused = false
     }
 
     private func loadFilterFromDefaults() {
@@ -277,6 +393,11 @@ struct TodoListView: View {
         if let savedFilter = TaskFilter(rawValue: rawValue) {
             selectedFilter = savedFilter
         }
+
+        if let rawSort = UserDefaults.standard.string(forKey: selectedSortKey),
+           let savedSort = TaskSort(rawValue: rawSort) {
+            selectedSort = savedSort
+        }
     }
 
     private func saveFilterToDefaults(_ filter: TaskFilter) {
@@ -285,6 +406,10 @@ struct TodoListView: View {
         // 2) Simpan ke UserDefaults dengan key tetap.
         // 3) Pada app launch berikutnya, nilai ini dibaca kembali oleh loadFilterFromDefaults().
         UserDefaults.standard.set(filter.rawValue, forKey: selectedFilterKey)
+    }
+
+    private func saveSortToDefaults(_ sort: TaskSort) {
+        UserDefaults.standard.set(sort.rawValue, forKey: selectedSortKey)
     }
 
     var body: some View {
@@ -328,32 +453,30 @@ struct TodoListView: View {
                             .fill(.ultraThinMaterial)
                     )
 
-                    HStack(spacing: 10) {
-                        // Ikon membantu pengguna mengenali bahwa area ini digunakan untuk menambah task baru.
-                        Image(systemName: "plus.circle.fill")
-                            .foregroundStyle(.blue)
+                    Button {
+                        isShowingCreateSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.blue)
 
-                        // TextField ini terhubung langsung ke @State newTitle.
-                        // Setiap huruf yang diketik akan mengubah state lokal ini, lalu SwiftUI merender ulang bagian yang perlu.
-                        TextField("Add a new task...", text: $newTitle)
-                            .textInputAutocapitalization(.sentences)
-                            .submitLabel(.done)
-                            .focused($inputFocused)
-                            .onSubmit(addTask)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Create a new task")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Open quick composer with title, notes, priority, and due date")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
 
-                        // Tombol ini memakai fungsi yang sama dengan submit keyboard.
-                        // Tujuannya agar satu aksi memiliki satu sumber logika yang konsisten.
-                        Button(action: addTask) {
-                            Text("Add")
-                                .fontWeight(.semibold)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(canAdd ? Color.blue : Color.gray.opacity(0.25))
-                                .foregroundStyle(.white)
-                                .clipShape(Capsule())
+                            Spacer()
+
+                            Image(systemName: "square.and.pencil")
+                                .foregroundStyle(.secondary)
                         }
-                        .disabled(!canAdd)
                     }
+                    .buttonStyle(.plain)
                     .padding(14)
                     .background(
                         // Card input dibuat terpisah agar area interaktif mudah dibaca.
@@ -372,6 +495,33 @@ struct TodoListView: View {
                     }
                     .pickerStyle(.segmented)
 
+                    HStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            TextField("Search title or notes", text: $searchText)
+                                .textInputAutocapitalization(.never)
+                                .disableAutocorrection(true)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.thinMaterial))
+
+                        Menu {
+                            Picker("Sort", selection: $selectedSort) {
+                                ForEach(TaskSort.allCases) { sort in
+                                    Text(sort.rawValue).tag(sort)
+                                }
+                            }
+                        } label: {
+                            Label("Sort", systemImage: "arrow.up.arrow.down.circle")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.thinMaterial))
+                        }
+                    }
+
                     // Statistik dipisahkan ke view lain supaya tanggung jawab setiap komponen jelas.
                     // TodoListView mengatur alur, sedangkan StatsHeaderView hanya menampilkan ringkasan.
                     StatsHeaderView(store: store)
@@ -380,7 +530,7 @@ struct TodoListView: View {
                         Text("Task List")
                             .font(.headline)
 
-                        if filteredIDs.isEmpty {
+                        if visibleItems.isEmpty {
                             // Empty state penting supaya pengguna tahu daftar kosong memang karena tidak ada hasil.
                             // Tanpa pesan ini, layar kosong bisa terasa seperti bug.
                             VStack(spacing: 8) {
@@ -390,6 +540,12 @@ struct TodoListView: View {
                                 Text("No tasks available for this filter")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
+
+                                if !searchText.isEmpty {
+                                    Text("Try another keyword or clear search")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 26)
@@ -399,7 +555,7 @@ struct TodoListView: View {
                             )
                         }
 
-                        ForEach(filteredIDs, id: \.self) { id in
+                        ForEach(visibleItems.map(\.id), id: \.self) { id in
                             if let todoBinding = binding(for: id) {
                                 // Binding ini menghubungkan row ke item asli di store.
                                 // Artinya, perubahan dari row akan kembali ke sumber data yang sama.
@@ -452,6 +608,39 @@ struct TodoListView: View {
             // Mekanisme ini membuat workflow simpan sederhana dan konsisten tanpa tombol Save.
             saveFilterToDefaults(newValue)
         }
+        .onChange(of: selectedSort) { newValue in
+            saveSortToDefaults(newValue)
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.markAllAsDone()
+                        }
+                    } label: {
+                        Label("Mark all as done", systemImage: "checkmark.circle")
+                    }
+
+                    Button(role: .destructive) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.clearCompleted()
+                        }
+                    } label: {
+                        Label("Clear completed", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $isShowingCreateSheet) {
+            NewTaskSheet { title, notes, priority, dueDate in
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+                    store.add(title: title, notes: notes, priority: priority, dueDate: dueDate)
+                }
+            }
+        }
     }
 }
 
@@ -468,11 +657,29 @@ struct StatsHeaderView: View {
         let doneCount = store.items.filter { $0.isDone }.count
         let total = store.items.count
         let openCount = max(total - doneCount, 0)
+        let completionRate = total == 0 ? 0 : Double(doneCount) / Double(total)
 
-        HStack(spacing: 10) {
-            StatCard(title: "Active", value: "\(openCount)", icon: "bolt.fill", tint: .orange)
-            StatCard(title: "Done", value: "\(doneCount)", icon: "checkmark.seal.fill", tint: .green)
-            StatCard(title: "Total", value: "\(total)", icon: "square.stack.3d.up.fill", tint: .blue)
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                StatCard(title: "Active", value: "\(openCount)", icon: "bolt.fill", tint: .orange)
+                StatCard(title: "Done", value: "\(doneCount)", icon: "checkmark.seal.fill", tint: .green)
+                StatCard(title: "Total", value: "\(total)", icon: "square.stack.3d.up.fill", tint: .blue)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Completion")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int(completionRate * 100))%")
+                        .font(.caption.weight(.semibold))
+                }
+                ProgressView(value: completionRate)
+                    .tint(.green)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.thinMaterial))
         }
         .frame(maxWidth: .infinity)
     }
@@ -544,6 +751,20 @@ struct TodoRowView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+
+                HStack(spacing: 6) {
+                    Label(todo.priority.title, systemImage: todo.priority.icon)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(todo.priority.tint.opacity(0.15), in: Capsule())
+
+                    if let dueDate = todo.dueDate {
+                        Label(dueDate.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                            .font(.caption2)
+                            .foregroundStyle(todo.isOverdue ? .red : .secondary)
+                    }
+                }
             }
 
             Spacer(minLength: 8)
@@ -597,6 +818,42 @@ struct TodoDetailView: View {
             }
 
             Section {
+                Picker("Priority", selection: $todo.priority) {
+                    ForEach(TodoPriority.allCases) { priority in
+                        Label(priority.title, systemImage: priority.icon)
+                            .tag(priority)
+                    }
+                }
+
+                Toggle(
+                    "Set due date",
+                    isOn: Binding(
+                        get: { todo.dueDate != nil },
+                        set: { isEnabled in
+                            if isEnabled {
+                                todo.dueDate = todo.dueDate ?? Calendar.current.date(byAdding: .day, value: 1, to: .now)
+                            } else {
+                                todo.dueDate = nil
+                            }
+                        }
+                    )
+                )
+
+                if todo.dueDate != nil {
+                    DatePicker(
+                        "Due date",
+                        selection: Binding(
+                            get: { todo.dueDate ?? .now },
+                            set: { todo.dueDate = $0 }
+                        ),
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                }
+            } header: {
+                Text("Planning")
+            }
+
+            Section {
                 // Tombol hapus dibuat destruktif agar niat aksinya jelas bagi user.
                 // Setelah ditekan, aksi diteruskan ke callback onDelete yang dimiliki parent.
                 Button(role: .destructive) {
@@ -611,6 +868,80 @@ struct TodoDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Task Details")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct NewTaskSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let onSave: (_ title: String, _ notes: String, _ priority: TodoPriority, _ dueDate: Date?) -> Void
+
+    @State private var title: String = ""
+    @State private var notes: String = ""
+    @State private var priority: TodoPriority = .medium
+    @State private var includeDueDate: Bool = false
+    @State private var dueDate: Date = Calendar.current.date(byAdding: .day, value: 1, to: .now) ?? .now
+    @FocusState private var titleFocused: Bool
+
+    private var canSave: Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Task") {
+                    TextField("Task title", text: $title)
+                        .textInputAutocapitalization(.sentences)
+                        .focused($titleFocused)
+
+                    TextField("Notes (optional)", text: $notes, axis: .vertical)
+                        .lineLimit(3...6)
+                }
+
+                Section("Priority") {
+                    Picker("Priority", selection: $priority) {
+                        ForEach(TodoPriority.allCases) { item in
+                            Label(item.title, systemImage: item.icon)
+                                .tag(item)
+                        }
+                    }
+                }
+
+                Section("Schedule") {
+                    Toggle("Set due date", isOn: $includeDueDate)
+
+                    if includeDueDate {
+                        DatePicker("Due date", selection: $dueDate, displayedComponents: [.date, .hourAndMinute])
+                    }
+                }
+            }
+            .navigationTitle("New Task")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        onSave(
+                            title.trimmingCharacters(in: .whitespacesAndNewlines),
+                            notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                            priority,
+                            includeDueDate ? dueDate : nil
+                        )
+                        dismiss()
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
+        .onAppear {
+            titleFocused = true
+        }
     }
 }
 
@@ -668,13 +999,26 @@ final class FirebaseTodoSyncService {
 }
 
 private extension TodoItem {
+    var isOverdue: Bool {
+        guard !isDone, let dueDate else { return false }
+        return dueDate < .now
+    }
+
     var firebaseMap: [String: Any] {
-        [
+        var payload: [String: Any] = [
             "id": id.uuidString,
             "title": title,
             "notes": notes,
-            "isDone": isDone
+            "isDone": isDone,
+            "priority": priority.rawValue,
+            "createdAt": createdAt.timeIntervalSince1970
         ]
+
+        if let dueDate {
+            payload["dueDate"] = dueDate.timeIntervalSince1970
+        }
+
+        return payload
     }
 
     init?(firebaseMap: [String: Any]) {
@@ -688,6 +1032,20 @@ private extension TodoItem {
             return nil
         }
 
-        self.init(id: id, title: title, notes: notes, isDone: isDone)
+        let priorityRaw = firebaseMap["priority"] as? Int ?? TodoPriority.medium.rawValue
+        let priority = TodoPriority(rawValue: priorityRaw) ?? .medium
+
+        let createdAt = (firebaseMap["createdAt"] as? TimeInterval).map(Date.init(timeIntervalSince1970:)) ?? .now
+        let dueDate = (firebaseMap["dueDate"] as? TimeInterval).map(Date.init(timeIntervalSince1970:))
+
+        self.init(
+            id: id,
+            title: title,
+            notes: notes,
+            isDone: isDone,
+            priority: priority,
+            createdAt: createdAt,
+            dueDate: dueDate
+        )
     }
 }
